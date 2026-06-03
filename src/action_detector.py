@@ -15,14 +15,14 @@ import numpy as np
 # Cada ROI cobre a área onde aparecem os chips de aposta na frente do seat.
 # ---------------------------------------------------------------------------
 SEAT_BET_ROIS_F: list[tuple[float, float, float, float]] = [
-    (0.245, 0.345, 0.375, 0.435),  # Seat 0: top-esq    — calibrado ✓ (1BB)
-    (0.430, 0.285, 0.570, 0.360),  # Seat 1: top-centro — calibrado ✓ (2BB)
-    (0.645, 0.455, 0.768, 0.548),  # Seat 2: top-dir    — chip "13" observado em (0.703, 0.504)
-    (0.620, 0.440, 0.775, 0.540),  # Seat 3: direita    — calibrado ✓ (4BB)
-    (0.620, 0.560, 0.760, 0.650),  # Seat 4: bot-dir    — simétrico ao Seat 6
-    (0.430, 0.640, 0.570, 0.730),  # Seat 5: bot-centro — simétrico ao Seat 1
-    (0.225, 0.540, 0.430, 0.660),  # Seat 6: bot-esq    — ampliado para capturar chip
-    (0.210, 0.440, 0.330, 0.540),  # Seat 7: esquerda   — calibrado ✓ (0.5BB)
+    (0.281, 0.334, 0.391, 0.414),  # S0 Top-Esq — calibrado
+    (0.461, 0.279, 0.571, 0.359),  # S1 Top-Ctr — calibrado
+    (0.597, 0.323, 0.707, 0.403),  # S2 Top-Dir — calibrado
+    (0.643, 0.479, 0.753, 0.559),  # S3 Direita — calibrado
+    (0.576, 0.560, 0.686, 0.640),  # S4 Bot-Dir — calibrado
+    (0.441, 0.632, 0.551, 0.712),  # S5 Hero — calibrado
+    (0.320, 0.558, 0.430, 0.638),  # S6 Bot-Esq — calibrado
+    (0.255, 0.469, 0.365, 0.549),  # S7 Esquerda — calibrado
 ]
 
 # ROIs dos labels de ação abaixo do nome+stack de cada seat
