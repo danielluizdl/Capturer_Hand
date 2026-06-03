@@ -10,9 +10,13 @@ from typing import Optional
 from src.gabarito_parser import HandHistory
 from src.video_pipeline import TableEvent
 from src.detectors import crop_table, detect_dealer_button
-from src.ocr_engine import ocr_title_bar, ocr_pot, ocr_hole_cards, ocr_winner, ocr_stacks
+from src.ocr_engine import ocr_title_bar, ocr_pot, ocr_hole_cards, ocr_winner, ocr_stacks, ocr_player_positions
 from src.card_classifier import extract_board_cards_slotted
 from src.seat_card_recognizer import find_showdown_cards
+from src.action_detector import (
+    read_action_labels, map_bets_to_seats,
+    FOLD_LABELS, CHECK_LABELS,
+)
 
 # 1 BB = $0.10 nas stakes $0.05/$0.10/$0.20 do vídeo de teste
 BB_TO_USD = 0.10
@@ -302,6 +306,9 @@ def _build_hand_for_segment(
 
     pot_by_street = {s: total_pot for s in streets[1:] if total_pot}
 
+    # Reconstrói sequência de ações
+    actions = _reconstruct_actions(seg, frames_cache, players)
+
     return HandHistory(
         table_id=table_id,
         button_seat=button_seat,
@@ -312,7 +319,7 @@ def _build_hand_for_segment(
         pot_by_street=pot_by_street,
         total_pot=total_pot or 0.0,
         winner=winner or "",
-        actions=[],
+        actions=actions,
         showdown=showdown,
     )
 
@@ -467,6 +474,172 @@ def _detect_streets(seg: list[TableEvent]) -> list[str]:
             streets.append("river")
             seen.add("river")
     return streets
+
+
+def _reconstruct_actions(
+    seg: list[TableEvent],
+    frames_cache: dict[int, np.ndarray],
+    players: dict,
+) -> list[dict]:
+    """
+    Reconstrói a sequência de ações dos jogadores a partir dos eventos bet_change/action.
+
+    Estratégia:
+    - Rastreia apostas por seat ao longo de cada street
+    - Quando o valor de uma aposta muda → alguém agiu
+    - Compara com o max_bet da street para inferir call/raise/bet
+    - Usa labels de ação (Passar, Desistir) para check e fold
+    - Hero: usa hero_call/hero_raise dos eventos de action
+
+    Retorna lista de dicts:
+      {player, action, amount, street}
+    """
+    actions: list[dict] = []
+
+    # Constrói mapeamento seat_idx → nome do jogador via posições espaciais
+    # (usa primeiro frame disponível do segmento)
+    seat_to_name: dict[int, str] = {}
+    for ev in sorted(seg, key=lambda e: e.timestamp):
+        crop = frames_cache.get(ev.frame_idx)
+        if crop is None:
+            continue
+        try:
+            positions = ocr_player_positions(crop)
+            if positions:
+                h, w = crop.shape[:2]
+                from src.action_detector import SEAT_AVATAR_CENTERS_F
+                for seat_idx, (ax_f, ay_f) in enumerate(SEAT_AVATAR_CENTERS_F):
+                    ax, ay = ax_f * w, ay_f * h
+                    best_name, best_dist = None, 999.0
+                    for p in positions:
+                        dist = ((p['cx'] - ax)**2 + (p['cy'] - ay)**2) ** 0.5
+                        if dist < best_dist:
+                            best_dist = dist
+                            best_name = p['name']
+                    if best_name and best_dist < w * 0.25:
+                        seat_to_name[seat_idx] = best_name
+                if seat_to_name:
+                    break
+        except Exception:
+            continue
+
+    # Street atual baseada na contagem de cartas do board
+    def _cards_to_street(n: int) -> str:
+        if n == 0: return "preflop"
+        if n == 3: return "flop"
+        if n == 4: return "turn"
+        return "river"
+
+    prev_bets: dict[int, float] = {}   # seat_idx → última aposta conhecida
+    max_bet:   float = 0.0             # maior aposta atual na street
+    cur_street = "preflop"
+    prev_board_cards = 0
+
+    for ev in sorted(seg, key=lambda e: e.timestamp):
+        # Detecta mudança de street → zera apostas
+        if ev.board_cards != prev_board_cards and ev.board_cards in (3, 4, 5):
+            prev_bets.clear()
+            max_bet = 0.0
+            prev_board_cards = ev.board_cards
+        cur_street = _cards_to_street(ev.board_cards)
+
+        seat_bets = ev.seat_bets or {}
+
+        # Detecta ações via labels (Passar, Desistir)
+        if ev.event_type in ("action", "bet_change", "pot_change"):
+            crop = frames_cache.get(ev.frame_idx)
+            if crop is not None:
+                try:
+                    labels = read_action_labels(crop)
+                    for seat_idx, label in labels.items():
+                        if not label:
+                            continue
+                        player = seat_to_name.get(seat_idx, f"seat_{seat_idx}")
+                        label_l = label.lower()
+                        if any(f in label_l for f in FOLD_LABELS):
+                            actions.append({
+                                "player": player,
+                                "action": "folds",
+                                "amount": 0.0,
+                                "street": cur_street,
+                            })
+                        elif any(c in label_l for c in CHECK_LABELS):
+                            actions.append({
+                                "player": player,
+                                "action": "checks",
+                                "amount": 0.0,
+                                "street": cur_street,
+                            })
+                except Exception:
+                    pass
+
+        # Detecta ações via mudança de aposta por seat
+        for seat_idx in range(8):
+            new_bet = seat_bets.get(seat_idx)
+            old_bet = prev_bets.get(seat_idx, 0.0)
+
+            if new_bet is None or new_bet <= 0:
+                continue
+            if new_bet <= old_bet:
+                continue  # sem mudança significativa
+
+            player = seat_to_name.get(seat_idx, f"seat_{seat_idx}")
+
+            if new_bet > max_bet:
+                # Aposta ou raise
+                if max_bet == 0.0:
+                    action_type = "bets"
+                else:
+                    action_type = "raises"
+                    new_bet = new_bet  # total bet amount
+                max_bet = new_bet
+                actions.append({
+                    "player": player,
+                    "action": action_type,
+                    "amount": round(new_bet * BB_TO_USD, 2),
+                    "street": cur_street,
+                })
+            elif abs(new_bet - max_bet) < 0.05:
+                # Call
+                actions.append({
+                    "player": player,
+                    "action": "calls",
+                    "amount": round(new_bet * BB_TO_USD, 2),
+                    "street": cur_street,
+                })
+
+            prev_bets[seat_idx] = new_bet
+
+        # Hero action via botões
+        if ev.hero_call is not None and ev.event_type == "action":
+            hero_name = seat_to_name.get(5, "dLzinN")
+            actions.append({
+                "player": hero_name,
+                "action": "calls",
+                "amount": round(ev.hero_call * BB_TO_USD, 2),
+                "street": cur_street,
+            })
+        elif ev.hero_raise is not None and ev.event_type == "action":
+            hero_name = seat_to_name.get(5, "dLzinN")
+            actions.append({
+                "player": hero_name,
+                "action": "raises",
+                "amount": round(ev.hero_raise * BB_TO_USD, 2),
+                "street": cur_street,
+            })
+
+    # Remove duplicatas mantendo ordem (mesmo player+action+street consecutivos)
+    deduped: list[dict] = []
+    for act in actions:
+        if deduped and (
+            deduped[-1]["player"] == act["player"] and
+            deduped[-1]["action"] == act["action"] and
+            deduped[-1]["street"] == act["street"]
+        ):
+            continue
+        deduped.append(act)
+
+    return deduped
 
 
 def _vote_slots_for_event(

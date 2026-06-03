@@ -7,6 +7,7 @@ from typing import Optional
 
 from src.detectors import crop_table, count_board_cards, has_action_buttons, detect_pot_change
 from src.ocr_engine import ocr_title_bar
+from src.action_detector import read_seat_bets, read_hero_buttons
 
 # Mapeamento fixo das 4 mesas — válido para todo o vídeo de teste.
 # mesas 2 e 3 têm banner de Jackpot cobrindo o título → hardcoded.
@@ -77,10 +78,13 @@ class TableEvent:
     frame_idx:   int
     table_idx:   int        # índice da mesa (0-3)
     table_id:    str        # "HL4017"
-    event_type:  str        # "board_change" | "pot_change" | "action" | "new_hand"
+    event_type:  str        # "board_change" | "pot_change" | "action" | "new_hand" | "bet_change"
     board_cards: int        # 0, 3, 4, 5
     pot_bb:      Optional[float]
     action_btns: bool
+    seat_bets:   dict       # {seat_idx: float|None} — apostas visíveis por seat
+    hero_call:   Optional[float] = None   # valor no botão "Pagar X BB"
+    hero_raise:  Optional[float] = None   # valor no botão "Aumentar X BB"
 
 
 def process_video(
@@ -110,13 +114,15 @@ def process_video(
     print(f"  Mesas ativas: {tids}")
 
     # Estado por mesa
-    prev_crops:   list[Optional[np.ndarray]] = [None] * 4
-    prev_cards:   list[int]                  = [-1]   * 4
-    table_ids:    list[Optional[str]]        = [None] * 4
-    ocr_done:     list[bool]                 = [False] * 4
-    ocr_attempts: list[int]                  = [0]    * 4
+    prev_crops:    list[Optional[np.ndarray]]   = [None] * 4
+    prev_cards:    list[int]                    = [-1]   * 4
+    table_ids:     list[Optional[str]]          = [None] * 4
+    ocr_done:      list[bool]                   = [False] * 4
+    ocr_attempts:  list[int]                    = [0]    * 4
     # Cache de hash de frame por mesa para skip de frames sem mudança
-    prev_hashes:  list[int | None]           = [None] * 4
+    prev_hashes:   list[int | None]             = [None] * 4
+    # Estado das apostas por seat para detecção de mudanças
+    prev_seat_bets: list[dict]                  = [{} for _ in range(4)]
     MAX_OCR_ATTEMPTS = 5
 
     events: dict[int, list[TableEvent]] = {i: [] for i in range(4)}
@@ -153,7 +159,7 @@ def process_video(
 
                 prev_n = prev_cards[tid]
 
-                # Detecta tipo de evento
+                # Detecta tipo de evento principal
                 ev_type = None
                 if prev_n >= 0:
                     if prev_n > 0 and n_cards == 0:
@@ -163,13 +169,25 @@ def process_video(
 
                 if prev_crops[tid] is not None:
                     changed, _ = detect_pot_change(prev_crops[tid], crop)
-                    if changed:
-                        if ev_type is None:
-                            ev_type = "pot_change"
+                    if changed and ev_type is None:
+                        ev_type = "pot_change"
 
-                if has_btn:
-                    if ev_type is None:
-                        ev_type = "action"
+                if has_btn and ev_type is None:
+                    ev_type = "action"
+
+                # Lê apostas por seat e botões do hero
+                cur_seat_bets = read_seat_bets(crop)
+                hero_btns = read_hero_buttons(crop) if has_btn else {}
+
+                # Detecta mudança em qualquer aposta de seat
+                prev_bets = prev_seat_bets[tid]
+                bets_changed = any(
+                    cur_seat_bets.get(s) != prev_bets.get(s)
+                    for s in range(8)
+                    if cur_seat_bets.get(s) is not None or prev_bets.get(s) is not None
+                )
+                if bets_changed and ev_type is None:
+                    ev_type = "bet_change"
 
                 if ev_type:
                     events[tid].append(TableEvent(
@@ -181,10 +199,14 @@ def process_video(
                         board_cards=n_cards,
                         pot_bb=None,
                         action_btns=has_btn,
+                        seat_bets=dict(cur_seat_bets),
+                        hero_call=hero_btns.get('call'),
+                        hero_raise=hero_btns.get('raise'),
                     ))
 
                 prev_cards[tid] = n_cards
                 prev_crops[tid] = crop.copy()
+                prev_seat_bets[tid] = dict(cur_seat_bets)
 
         frame_num += 1
 

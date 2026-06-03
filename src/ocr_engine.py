@@ -299,6 +299,70 @@ def ocr_stacks(crop: np.ndarray) -> dict[str, float]:
     return result
 
 
+def ocr_player_positions(crop: np.ndarray) -> list[dict]:
+    """
+    Retorna lista de {'name': str, 'stack_bb': float, 'cx': float, 'cy': float}
+    para cada jogador detectado. cx/cy são coordenadas do texto do nome no crop.
+    """
+    items = _raw_ocr(crop)
+    if not items:
+        return []
+
+    entries = []
+    for bbox, text, conf in items:
+        cx = float(np.mean([p[0] for p in bbox]))
+        cy = float(np.mean([p[1] for p in bbox]))
+        entries.append((cx, cy, text, conf))
+
+    bb_values: list[tuple[float, float, float]] = []
+    name_candidates: list[tuple[float, float, str]] = []
+
+    for cx, cy, text, conf in entries:
+        m = re.search(r'([\d,\.O0lI]{2,})\s*BB', text, re.IGNORECASE)
+        if m:
+            try:
+                val_str = m.group(1).replace(",", ".").translate(
+                    str.maketrans({'O': '0', 'o': '0', 'l': '1', 'I': '1'})
+                )
+                val = float(val_str)
+                if 0.5 <= val <= 2000:
+                    bb_values.append((cx, cy, val))
+            except ValueError:
+                pass
+        elif conf >= 0.7 and len(text.strip()) >= 3:
+            clean = text.strip()
+            if any(c.isalpha() for c in clean) and not re.fullmatch(r'[\d,\.]+\s*BB?', clean, re.I):
+                name_candidates.append((cx, cy, clean))
+
+    result = []
+    used_names: set[str] = set()
+    for bx, by, bb in bb_values:
+        best_name = None
+        best_dist = 120.0
+        best_pos = (bx, by)
+        for nx, ny, name in name_candidates:
+            if name in used_names:
+                continue
+            dy = abs(ny - by)
+            dx = abs(nx - bx)
+            if dy < 40 and dx < 300:
+                dist = dy * 2 + dx * 0.5
+                if dist < best_dist:
+                    best_dist = dist
+                    best_name = name
+                    best_pos = (nx, ny)
+        if best_name:
+            used_names.add(best_name)
+            result.append({
+                'name': best_name,
+                'stack_bb': bb,
+                'cx': best_pos[0],
+                'cy': best_pos[1],
+            })
+
+    return result
+
+
 def ocr_board_cards(crop: np.ndarray, n_cards: int) -> list[str]:
     """
     Extrai cartas do board via classificador cor+OCR.
